@@ -1,12 +1,4 @@
-# ------------------------------------------------------------------------
-# Conditional DETR
-# Copyright (c) 2021 Microsoft. All Rights Reserved.
-# Licensed under the Apache License, Version 2.0 [see LICENSE for details]
-# ------------------------------------------------------------------------
-# Copied from DETR (https://github.com/facebookresearch/detr)
-# Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved.
-# ------------------------------------------------------------------------
-
+# Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 """
 Transforms and data augmentation for both image + bbox.
 """
@@ -30,7 +22,9 @@ def crop(image, target, region):
     # should we do something wrt the original size?
     target["size"] = torch.tensor([h, w])
 
-    fields = ["labels", "area", "iscrowd"]
+    # fields = ["labels", "area", "iscrowd"]
+    # 找到 fields 列表，把你的新字段加进去
+    fields = ["labels", "area", "iscrowd", "ann_ids", "character_ids"] # ！！！新增字段
 
     if "boxes" in target:
         boxes = target["boxes"]
