@@ -26,6 +26,10 @@ from .segmentation import (DETRsegm, PostProcessPanoptic, PostProcessSegm,
                            dice_loss, sigmoid_focal_loss)
 from .transformer import build_transformer
 
+# 用于加载 ViT
+import torchvision
+import timm
+
 
 class ConditionalDETR(nn.Module):
     """ This is the Conditional DETR module that performs object detection """
@@ -49,6 +53,29 @@ class ConditionalDETR(nn.Module):
         self.input_proj = nn.Conv2d(backbone.num_channels, hidden_dim, kernel_size=1)
         self.backbone = backbone
         self.aux_loss = aux_loss
+        
+        # ================= [Magi 新增模块: 使用 timm 加载 ViT] =================
+        # 使用 timm 加载 ViT-Base 模型
+        # num_classes=0 表示移除最后的分类层，直接获取特征向量
+        model_name = 'vit_small_patch16_224' 
+        print(f"-> Loading ViT via timm: {model_name}")
+        
+        self.crop_encoder = timm.create_model(model_name, pretrained=True, num_classes=0)
+        
+        # 显式获取特征维度。对于 vit_base_patch16_224，维度通常是 768
+        self.crop_dim = self.crop_encoder.num_features 
+        
+        # 确保 ViT 是可训练的（微调模式）
+        for param in self.crop_encoder.parameters():
+            param.requires_grad = True
+            
+        # 角色聚类头: 输入维度 = DETR(256) + ViT(768) = 1024
+        fusion_dim = hidden_dim + self.crop_dim
+        self.cluster_embed = MLP(fusion_dim, fusion_dim, 256, 3)
+
+        # 说话人关系头: 保持 hidden_dim * 2 (仅使用 DETR 特征)
+        self.relation_embed = MLP(hidden_dim * 2, hidden_dim, 2, 3)
+        # =====================================================================
 
         # init prior_prob setting for focal loss
         prior_prob = 0.01
@@ -88,11 +115,57 @@ class ConditionalDETR(nn.Module):
             tmp = self.bbox_embed(hs[lvl])
             tmp[..., :2] += reference_before_sigmoid
             outputs_coord = tmp.sigmoid()
+            # 【关键防御】强制确保 w 和 h 大于 0，防止 GIoU 崩溃
+            outputs_coord = torch.max(outputs_coord, torch.as_tensor(1e-6, device=outputs_coord.device))
             outputs_coords.append(outputs_coord)
         outputs_coord = torch.stack(outputs_coords)
 
         outputs_class = self.class_embed(hs)
-        out = {'pred_logits': outputs_class[-1], 'pred_boxes': outputs_coord[-1]}
+        
+        # 获取最后一层输出用于附加任务
+        last_hs = hs[-1]                # [bs, nq, hidden_dim]
+        last_boxes = outputs_coord[-1]  # [bs, nq, 4] (cx, cy, w, h) normalized
+        bs, nq, hidden_dim = last_hs.shape
+
+        # ================= [Magi 视觉特征提取模块] =================
+        # A. 坐标转换：归一化 cxcywh -> 绝对像素 xyxy [cite: 165, 185]
+        img_h, img_w = samples.tensors.shape[-2:]
+        scale_fct = torch.tensor([img_w, img_h, img_w, img_h], device=last_hs.device).view(1, 1, 4)
+        boxes_abs_xyxy = box_ops.box_cxcywh_to_xyxy(last_boxes * scale_fct)
+
+        # B. 裁剪图像 (RoI Align) 并提取特征 [cite: 192, 213]
+        rois = [boxes_abs_xyxy[i] for i in range(bs)]
+        # 裁剪为 224x224 喂给 ViT [cite: 213]
+        crops = torchvision.ops.roi_align(samples.tensors, rois, output_size=(224, 224), spatial_scale=1.0)
+        crop_features = self.crop_encoder(crops) # [bs*nq, 768]
+        crop_features = crop_features.view(bs, nq, -1) # [bs, nq, 768]
+
+        # ================= [Magi 预测任务模块] =================
+        
+        # 任务 1: 角色聚类 (Character Clustering)
+        # 融合 DETR 上下文和 ViT 局部细节特征 [cite: 166, 194]
+        fused_features = torch.cat([last_hs, crop_features], dim=-1) # [bs, nq, fusion_dim]
+        # 映射到 Embedding 空间 (身份证向量) [cite: 193]
+        cluster_embeddings = self.cluster_embed(fused_features) 
+        cluster_embeddings = F.normalize(cluster_embeddings, p=2, dim=-1)
+        # 计算相似度矩阵 (N x N) [cite: 193, 1031]
+        pred_sim_matrix = torch.bmm(cluster_embeddings, cluster_embeddings.transpose(1, 2))
+
+        # 任务 2: 说话人关联 (Speaker Association)
+        # 仅使用 DETR 特征处理空间布局关系 [cite: 197]
+        hs_i = last_hs.unsqueeze(2).expand(bs, nq, nq, -1)
+        hs_j = last_hs.unsqueeze(1).expand(bs, nq, nq, -1)
+        # 成对拼接特征用于关系判定 [cite: 197]
+        hs_pair = torch.cat([hs_i, hs_j], dim=-1) # [bs, nq, nq, hidden_dim * 2]
+        pred_rels_speaker = self.relation_embed(hs_pair) # [bs, nq, nq, 2]
+        
+        out = {'pred_logits': outputs_class[-1],
+               'pred_boxes': outputs_coord[-1],
+                # 将新结果加入输出字典
+                'pred_rels_speaker': pred_rels_speaker,
+                'pred_rels_cluster': pred_sim_matrix,   # 用于 Loss 1 (MSE)
+                'pred_cluster_features': cluster_embeddings # [新增] 用于 Loss 2 (Contrastive)
+              }
         if self.aux_loss:
             out['aux_outputs'] = self._set_aux_loss(outputs_class, outputs_coord)
         return out
@@ -219,6 +292,173 @@ class SetCriterion(nn.Module):
         }
         return losses
 
+    # ================= [Magi 新增] 关系/说话人损失 =================
+    def loss_relations(self, outputs, targets, indices, num_boxes):
+        """
+        监督关系矩阵：
+        如果 Query i (Text) 和 Query j (Body) 在 GT 中有关系，则分类为 1，否则为 0。
+        """
+        if 'pred_rels_speaker' not in outputs:
+            return {} # 返回空字典，不计算此层的关系损失
+
+        src_rels = outputs['pred_rels_speaker'] # [bs, nq, nq, 2]
+        
+        loss_rel = 0
+        
+        for b, (pred_idxs, tgt_idxs) in enumerate(indices):
+            # 1. 初始化目标矩阵: 全 0 (无关系)
+            # targets[b]['rels'] 存储的是 GT 的索引对 [[gt_idx_1, gt_idx_2], ...]
+            gt_rels = targets[b]['rels']
+            
+            # 我们需要构建一个 [nq, nq] 的 Target Mask，默认为 "无关系(0)"
+            # target_rel_map = torch.zeros((self.num_queries, self.num_queries), dtype=torch.long, device=src_rels.device)
+            # 修改后（动态获取 nq）：
+            nq = src_rels.shape[1] 
+            target_rel_map = torch.zeros((nq, nq), dtype=torch.long, device=src_rels.device)
+            
+            # 2. 建立 GT index -> Pred index 的映射
+            gt_to_pred = {gt.item(): pred.item() for gt, pred in zip(tgt_idxs, pred_idxs)}
+            
+            # 3. 填充正样本
+            for rel in gt_rels:
+                s_gt, o_gt = rel[0].item(), rel[1].item()
+                if s_gt in gt_to_pred and o_gt in gt_to_pred:
+                    s_pred = gt_to_pred[s_gt]
+                    o_pred = gt_to_pred[o_gt]
+                    # 检查索引是否在当前 nq 范围内
+                    if s_pred < nq and o_pred < nq:
+                        target_rel_map[s_pred, o_pred] = 1
+            
+            # 4. 计算 CrossEntropy
+            # src_rels[b]: [nq, nq, 2] -> permute -> [2, nq, nq]
+            # 为了减少计算量，Magi 通常也只计算匹配到的 Query 之间的 Loss
+            # 但这里为了简单，我们可以先计算全局，正样本极其稀疏，建议用 Focal Loss
+            # 这里先演示标准的 CrossEntropy，你可以稍后换成 Focal
+            
+            # 展平计算
+            loss_rel += F.cross_entropy(src_rels[b].flatten(0, 1), target_rel_map.flatten())
+
+        return {'loss_rel': loss_rel / len(targets)}
+    
+        # ================= [Magi 新增] 角色聚类损失 =================
+    def loss_cluster_sim(self, outputs, targets, indices, num_boxes):
+        """
+        监督相似度矩阵：
+        如果 Query i 和 Query j 匹配到的 GT 拥有相同的 character_id，则相似度应趋向 1。
+        否则趋向 0 或 -1。
+        """
+        if 'pred_rels_cluster' not in outputs:
+            return {} # 辅助层不计算聚类损失
+
+        pred_sim = outputs['pred_rels_cluster'] # [bs, nq, nq]
+        
+        loss_cluster = 0
+        
+        for b, (pred_idxs, tgt_idxs) in enumerate(indices):
+            # 获取当前图片所有 GT 的 character_id
+            # 注意：targets[b]['character_ids'] 是我们在 datasets/coco.py 里新加的
+            gt_char_ids = targets[b]['character_ids'][tgt_idxs] 
+            
+            # 找到有效的角色 (id != -1)
+            valid_mask = gt_char_ids != -1
+            if valid_mask.sum() < 2: 
+                continue # 如果图中少于2个角色，无法计算聚类 Loss
+                
+            # 筛选出匹配到有效角色的 Prediction 索引
+            valid_pred_idxs = pred_idxs[valid_mask]
+            valid_char_ids = gt_char_ids[valid_mask]
+            
+            # 构建目标相似度矩阵 [n_valid, n_valid]
+            # 如果 id 相同，target = 1, 否则 target = -1 (或 0)
+            target_sim = (valid_char_ids.unsqueeze(1) == valid_char_ids.unsqueeze(0)).float()
+            target_sim = target_sim * 2 - 1 # 将 {0,1} 映射到 {-1, 1}
+            
+            # 取出对应的预测相似度子矩阵
+            current_pred_sim = pred_sim[b][valid_pred_idxs][:, valid_pred_idxs]
+            
+            # 计算 MSE Loss
+            loss_cluster += F.mse_loss(current_pred_sim, target_sim)
+            
+        return {'loss_cluster': loss_cluster / len(targets)}
+    
+    # ================= [Magi 补全] 聚类损失之二：对比损失 =================
+    def loss_cluster_contrast(self, outputs, targets, indices, num_boxes):
+        """
+        SupCon Loss: 拉近同一张图中属于同一角色的 Query 特征，推远不同角色的特征。
+        """
+        if 'pred_cluster_features' not in outputs:
+            return {}
+
+        # [bs, nq, dim]
+        features = outputs['pred_cluster_features'] 
+        temperature = 0.1 # Magi 论文常用的温度系数
+        
+        loss_contrast = 0
+        valid_batches = 0
+
+        for b, (pred_idxs, tgt_idxs) in enumerate(indices):
+            # 1. 获取匹配到的 Ground Truth 角色 ID
+            gt_char_ids = targets[b]['character_ids'][tgt_idxs] 
+            
+            # 2. 过滤掉非角色物体 (假设 -1 代表无身份/背景/文本)
+            valid_mask = gt_char_ids != -1
+            if valid_mask.sum() < 2: 
+                continue # 如果有效角色少于2个，无法计算对比损失，跳过
+                
+            # 3. 提取有效特征和对应的 Label
+            # features[b]: [nq, dim] -> valid_feats: [num_valid, dim]
+            valid_pred_idxs = pred_idxs[valid_mask]
+            valid_feats = features[b][valid_pred_idxs]
+            valid_labels = gt_char_ids[valid_mask]
+
+            # 4. 计算相似度矩阵 (Dot Product)
+            # [num_valid, num_valid]
+            sim_matrix = torch.matmul(valid_feats, valid_feats.T) / temperature
+            
+            # 5. 为了数值稳定性，减去最大值
+            sim_matrix_max, _ = torch.max(sim_matrix, dim=1, keepdim=True)
+            sim_matrix = sim_matrix - sim_matrix_max.detach()
+
+            # 6. 构建正样本 Mask (同 ID 为 1，不同 ID 为 0)
+            # mask[i, j] = 1 if label[i] == label[j]
+            labels_view = valid_labels.contiguous().view(-1, 1)
+            mask = torch.eq(labels_view, labels_view.T).float().to(features.device)
+            
+            # 移除对角线 (自己对自己不算正样本)
+            logits_mask = torch.scatter(
+                torch.ones_like(mask), 
+                1, 
+                torch.arange(mask.shape[0]).view(-1, 1).to(features.device), 
+                0
+            )
+            mask = mask * logits_mask
+
+            # 7. 计算 Log-Sum-Exp (分母)
+            # exp_logits: [num_valid, num_valid]
+            exp_logits = torch.exp(sim_matrix) * logits_mask
+            log_prob = sim_matrix - torch.log(exp_logits.sum(1, keepdim=True) + 1e-6)
+
+            # 8. 计算 Mean Log-Likelihood (只计算正样本对)
+            # mean_log_prob_pos: 每个样本所有正样本对的 log 概率之和 / 正样本数量
+            mask_sum = mask.sum(1)
+            # 避免除以 0
+            mask_sum = torch.where(mask_sum == 0, torch.ones_like(mask_sum), mask_sum)
+            
+            mean_log_prob_pos = (mask * log_prob).sum(1) / mask_sum
+
+            # Loss = -1/N * Sum(Mean Log Prob)
+            # 只有那些确实有正样本配对的样本才计入 Loss
+            has_positives = mask.sum(1) > 0
+            if has_positives.sum() > 0:
+                loss = - (mean_log_prob_pos * has_positives.float()).sum() / has_positives.sum()
+                loss_contrast += loss
+                valid_batches += 1
+
+        if valid_batches > 0:
+            return {'loss_cluster_contrast': loss_contrast / valid_batches}
+        else:
+            return { }
+
     def _get_src_permutation_idx(self, indices):
         # permute predictions following indices
         batch_idx = torch.cat([torch.full_like(src, i) for i, (src, _) in enumerate(indices)])
@@ -236,7 +476,11 @@ class SetCriterion(nn.Module):
             'labels': self.loss_labels,
             'cardinality': self.loss_cardinality,
             'boxes': self.loss_boxes,
-            'masks': self.loss_masks
+            'masks': self.loss_masks,
+            # === Magi 的三个额外 Loss ===
+            'relations': self.loss_relations,           # 关系 (CE)
+            'cluster_sim': self.loss_cluster_sim,       # 聚类1 (MSE)
+            'cluster_contrast': self.loss_cluster_contrast # 聚类2 (SupCon)
         }
         assert loss in loss_map, f'do you really want to compute {loss} loss?'
         return loss_map[loss](outputs, targets, indices, num_boxes, **kwargs)
@@ -342,11 +586,11 @@ def build(args):
     # you should pass `num_classes` to be 2 (max_obj_id + 1).
     # For more details on this, check the following discussion
     # https://github.com/facebookresearch/detr/issues/108#issuecomment-650269223
-    num_classes = 20 if args.dataset_file != 'coco' else 91
+    num_classes = 3 if args.dataset_file != 'coco' else 3
     if args.dataset_file == "coco_panoptic":
         # for panoptic, we just add a num_classes that is large enough to hold
         # max_obj_id + 1, but the exact value doesn't really matter
-        num_classes = 250
+        num_classes = 3
     device = torch.device(args.device)
 
     backbone = build_backbone(args)
@@ -365,17 +609,37 @@ def build(args):
     matcher = build_matcher(args)
     weight_dict = {'loss_ce': args.cls_loss_coef, 'loss_bbox': args.bbox_loss_coef}
     weight_dict['loss_giou'] = args.giou_loss_coef
+    
+    # ================= [Magi 新增] 添加新任务的权重 =================
+    # 这里我们直接硬编码为 1.0，或者你可以去 main.py 添加对应的参数再在这里引用
+    weight_dict['loss_rel'] = 1.0                # 关系损失 (Speaker)
+    weight_dict['loss_cluster_sim'] = 1.0        # 聚类损失1 (MSE)
+    weight_dict['loss_cluster_contrast'] = 1.0   # 聚类损失2 (SupCon)
+    # ============================================================
+    
     if args.masks:
         weight_dict["loss_mask"] = args.mask_loss_coef
         weight_dict["loss_dice"] = args.dice_loss_coef
-    # TODO this is a hack
+#     # TODO this is a hack
+#     if args.aux_loss:
+#         aux_weight_dict = {}
+#         for i in range(args.dec_layers - 1):
+#             aux_weight_dict.update({k + f'_{i}': v for k, v in weight_dict.items()})
+#         weight_dict.update(aux_weight_dict)
+
+#     losses = ['labels', 'boxes', 'cardinality']
+    
+    # 处理辅助损失 (Aux Loss) - 这段代码会自动把上面加的权重也复制给中间层
     if args.aux_loss:
         aux_weight_dict = {}
         for i in range(args.dec_layers - 1):
             aux_weight_dict.update({k + f'_{i}': v for k, v in weight_dict.items()})
         weight_dict.update(aux_weight_dict)
 
-    losses = ['labels', 'boxes', 'cardinality']
+    # === 修改 losses 列表，加入新任务的名字 ===
+    losses = ['labels', 'boxes', 'cardinality', 'relations', 'cluster_sim', 'cluster_contrast']
+    # ============================================================
+    
     if args.masks:
         losses += ["masks"]
     criterion = SetCriterion(num_classes, matcher=matcher, weight_dict=weight_dict,

@@ -60,7 +60,7 @@ def get_args_parser():
                         help="Dropout applied in the transformer")
     parser.add_argument('--nheads', default=8, type=int,
                         help="Number of attention heads inside the transformer's attentions")
-    parser.add_argument('--num_queries', default=300, type=int,
+    parser.add_argument('--num_queries', default=100, type=int,
                         help="Number of query slots")
     parser.add_argument('--pre_norm', action='store_true')
 
@@ -139,12 +139,21 @@ def main(args):
     print('number of params:', n_parameters)
 
     param_dicts = [
-        {"params": [p for n, p in model_without_ddp.named_parameters() if "backbone" not in n and p.requires_grad]},
-        {
-            "params": [p for n, p in model_without_ddp.named_parameters() if "backbone" in n and p.requires_grad],
-            "lr": args.lr_backbone,
-        },
+        # 1. 普通参数 (Transformer, 新增的关系头和聚类头) - 使用 args.lr (通常 1e-4)
+        {"params": [p for n, p in model_without_ddp.named_parameters() 
+                   if "backbone" not in n and "crop_encoder" not in n and p.requires_grad]},
+    
+        # 2. CNN Backbone 参数 - 使用 args.lr_backbone (通常 1e-5)
+        {"params": [p for n, p in model_without_ddp.named_parameters() 
+                   if "backbone" in n and p.requires_grad],
+         "lr": args.lr_backbone},
+    
+        # 3. ViT Crop Encoder 参数 (Magi 核心模块) - 建议也使用较小的学习率
+        {"params": [p for n, p in model_without_ddp.named_parameters() 
+                   if "crop_encoder" in n and p.requires_grad],
+         "lr": args.lr_backbone}, # 推荐设为与 backbone 一致或更小（如 1e-5）
     ]
+    
     optimizer = torch.optim.AdamW(param_dicts, lr=args.lr,
                                   weight_decay=args.weight_decay)
     lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, args.lr_drop)
@@ -185,7 +194,24 @@ def main(args):
                 args.resume, map_location='cpu', check_hash=True)
         else:
             checkpoint = torch.load(args.resume, map_location='cpu')
-        model_without_ddp.load_state_dict(checkpoint['model'])
+        
+        checkpoint_model = checkpoint['model']
+
+        # --- 新增：手动剔除维度不匹配的 query_embed ---
+        if 'query_embed.weight' in checkpoint_model:
+            checkpoint_shape = checkpoint_model['query_embed.weight'].shape
+            model_shape = model_without_ddp.query_embed.weight.shape
+            
+            if checkpoint_shape != model_shape:
+                print(f"=> Warning: Skipping 'query_embed.weight' due to size mismatch: "
+                      f"checkpoint {checkpoint_shape} vs model {model_shape}")
+                del checkpoint_model['query_embed.weight']
+
+        # model_without_ddp.load_state_dict(checkpoint['model'])
+        # 使用 strict=False 加载其余匹配的权重
+        msg = model_without_ddp.load_state_dict(checkpoint_model, strict=False)
+        print(f"=> Loaded checkpoint with strict=False. Missing keys: {len(msg.missing_keys)}")
+        
         if not args.eval and 'optimizer' in checkpoint and 'lr_scheduler' in checkpoint and 'epoch' in checkpoint:
             optimizer.load_state_dict(checkpoint['optimizer'])
             lr_scheduler.load_state_dict(checkpoint['lr_scheduler'])

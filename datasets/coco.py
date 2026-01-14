@@ -40,37 +40,45 @@ class CocoDetection(torchvision.datasets.CocoDetection):
         image_id = self.ids[idx]
         target = {'image_id': image_id, 'annotations': target}
     
-        img, target = self.prepare(img, target) # 执行第一步，埋下 ID
+        # 1. 执行 prepare (现在它只负责转框和 ID 埋设)
+        img, target = self.prepare(img, target) 
     
+        # 2. 执行 transforms (裁剪、翻转等)
         if self._transforms is not None:
-            img, target = self._transforms(img, target) # 执行第二步，ID 随框裁剪
+            img, target = self._transforms(img, target) 
         
-        # === 现在开始构建真正的关系矩阵 ===
-        # 此时 target['ann_ids'] 里是当前图片中剩下的所有物体的原始 ID
+        # 3. 此时开始构建最终的关系矩阵
+        # 此时的 target['ann_ids'] 是经过裁剪后留在图里的物体原始 ID
         current_ids = target['ann_ids'].tolist()
-        # 建立【原始ID -> 当前Tensor索引】的映射表
         id_to_idx = {ann_id: i for i, ann_id in enumerate(current_ids)}
     
         combined_rels = []
     
-        # 1. 处理 Speaking 关系 (从全局 JSON 查找)
-        # 只有当 sub 和 obj 都在当前的 id_to_idx 中（即都没被切掉），才保留
+        # 遍历全局关系，筛选出属于当前图片且物体都在图里的关系
         for rel in self.prepare.coco_dict.get('relations', []):
+            # 必须增加 image_id 匹配，否则 10万条关系扫描会极慢且出错
+            if rel['image_id'] != image_id:
+                continue
+                
             s_id, o_id = rel['subject_id'], rel['object_id']
             if s_id in id_to_idx and o_id in id_to_idx:
-                combined_rels.append([id_to_idx[s_id], id_to_idx[o_id], 1])
+                # 即使一个 s_id 对应 12 个 o_id，这里也会循环 12 次并添加 12 条记录
+                combined_rels.append([id_to_idx[s_id], id_to_idx[o_id], 1]) # 1: belongs_to
     
-        # 2. 处理 Same Person 关系 (利用 character_ids)
+        # 处理 Same Person 关系
         char_ids = target['character_ids'].tolist()
-        labels = target['labels'].tolist()
-        for i in range(len(labels)):
-            for j in range(i + 1, len(labels)):
-                if labels[i] == 1 and labels[j] == 1: # 假设 1 是 Body
-                    if char_ids[i] != -1 and char_ids[i] == char_ids[j]:
-                        combined_rels.append([i, j, 2])
-                        combined_rels.append([j, i, 2])
-                    
-        target['rels'] = torch.as_tensor(combined_rels, dtype=torch.long)
+        for i in range(len(char_ids)):
+            for j in range(i + 1, len(char_ids)):
+                if char_ids[i] != -1 and char_ids[i] == char_ids[j]:
+                    combined_rels.append([i, j, 2]) # 2: same_character
+                    combined_rels.append([j, i, 2])
+        
+        # 最终打包，确保格式为 [N, 3]
+        if len(combined_rels) > 0:
+            target['rels'] = torch.as_tensor(combined_rels, dtype=torch.long)
+        else:
+            target['rels'] = torch.zeros((0, 3), dtype=torch.long)
+            
         return img, target
 
 def convert_coco_poly_to_mask(segmentations, height, width):
@@ -152,23 +160,6 @@ class ConvertCocoPolysToMask(object):
 
         target["orig_size"] = torch.as_tensor([int(h), int(w)])
         target["size"] = torch.as_tensor([int(h), int(w)])
-        
-        # ！！！新增：处理关系
-        rels = []
-        if 'relations' in self.coco_dict: # 假设我们在初始化时存了全局关系
-            # 我们需要建立一个从 COCO ann_id 到当前图像中 list 索引的映射
-            # 因为模型内部只认识 0, 1, 2... 这种相对索引
-            ann_id_to_idx = {ann['id']: i for i, ann in enumerate(anno)}
-        
-            image_id = target['image_id']
-            # 找出属于这张图的所有关系
-            for rel in self.coco_dict['relations']:
-                sub_id = rel['subject_id']
-                obj_id = rel['object_id']
-                if sub_id in ann_id_to_idx and obj_id in ann_id_to_idx:
-                    rels.append([ann_id_to_idx[sub_id], ann_id_to_idx[obj_id]])
-
-        target['rels'] = torch.as_tensor(rels, dtype=torch.long) if len(rels) > 0 else torch.zeros((0, 2), dtype=torch.long)
         
         # 在 ConvertCocoPolysToMask.__call__ 结尾处添加：
         target["ann_ids"] = torch.tensor([obj["id"] for obj in anno], dtype=torch.long)[keep]
